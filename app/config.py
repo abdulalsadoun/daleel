@@ -23,6 +23,8 @@ class Settings(BaseSettings):
     host: str = "0.0.0.0"
     port: int = 8080
     session_max_age: int = 60 * 60 * 24 * 7  # 7 days
+    # Set true when serving Daleel over HTTPS (e.g. behind NPM with a cert)
+    cookie_secure: bool = False
 
     def locked_keys(self) -> set[str]:
         """Setting keys pinned by the environment (shown read-only in UI)."""

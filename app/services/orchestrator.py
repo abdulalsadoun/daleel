@@ -29,7 +29,7 @@ from ..models import Instance, Record, RecordStatus, Service, Target
 from ..providers import build_provider
 from ..providers.base import DnsProvider, HostRef, ProxyProvider, RecordRef, SslConfig
 from ..security import decrypt_config
-from .notifier import notify_all
+from .events import emit
 
 
 @dataclass
@@ -61,7 +61,11 @@ async def publish_service(
     forward_port: int,
     target_id: int,
     forward_scheme: str = "http",
+    on_step=None,
 ) -> PublishResult:
+    async def step(**ev):
+        if on_step:
+            await on_step(ev)
     target = await session.scalar(
         select(Target)
         .options(selectinload(Target.dns_instances))
@@ -96,6 +100,7 @@ async def publish_service(
         service_id=service.id, instance_id=proxy_instance.id, kind="proxy_host"
     )
     session.add(proxy_record)
+    await step(instance=proxy_instance.name, kind="proxy_host", status="running")
     try:
         ssl = SslConfig(certificate_id=target.default_certificate_id)
         host_ref = await proxy.create_host(
@@ -103,7 +108,9 @@ async def publish_service(
         )
         proxy_record.external_ref = host_ref.external_id
         proxy_record.status = RecordStatus.ACTIVE
+        await step(instance=proxy_instance.name, kind="proxy_host", status="ok")
     except Exception as exc:
+        await step(instance=proxy_instance.name, kind="proxy_host", status="fail", detail=str(exc)[:200])
         # Anchor failed: abort the publish entirely, leave nothing behind.
         await session.rollback()
         raise OrchestratorError(f"Proxy host creation failed: {exc}") from exc
@@ -120,7 +127,9 @@ async def publish_service(
             rec.status = RecordStatus.FAILED
             rec.detail = "Instance disabled"
             result.dns_results[inst.name] = False
+            await step(instance=inst.name, kind="cname", status="fail", detail="disabled")
             continue
+        await step(instance=inst.name, kind="cname", status="running")
         dns = _provider_for(inst)
         assert isinstance(dns, DnsProvider)
         try:
@@ -128,19 +137,27 @@ async def publish_service(
             rec.external_ref = ref.external_id
             rec.status = RecordStatus.ACTIVE
             result.dns_results[inst.name] = True
+            await step(instance=inst.name, kind="cname", status="ok")
         except Exception as exc:
             rec.status = RecordStatus.FAILED
             rec.detail = str(exc)[:500]
             result.dns_results[inst.name] = False
+            await step(instance=inst.name, kind="cname", status="fail", detail=str(exc)[:200])
         finally:
             await dns.close()
 
     await session.commit()
+    details = [{"instance": proxy_instance.name, "kind": "proxy_host", "status": "ok"}] + [
+        {"instance": n, "kind": "cname", "status": "ok" if ok else "fail"}
+        for n, ok in result.dns_results.items()
+    ]
     if result.fully_synced:
-        await notify_all(session, f"**Published** `{domain}` \u2192 `{forward_ip}:{forward_port}` \u2014 fully in sync", "ok")
+        await emit(session, "publish", "ok",
+                   f"**Published** `{domain}` \u2192 `{forward_ip}:{forward_port}` \u2014 fully in sync", details)
     else:
         failed = ", ".join(n for n, ok in result.dns_results.items() if not ok)
-        await notify_all(session, f"**Published** `{domain}` \u2192 `{forward_ip}:{forward_port}` \u2014 DNS failed on: {failed}", "warn")
+        await emit(session, "publish", "warn",
+                   f"**Published** `{domain}` \u2192 `{forward_ip}:{forward_port}` \u2014 DNS failed on: {failed}", details)
     return result
 
 
@@ -160,7 +177,9 @@ async def retry_record(session: AsyncSession, record_id: int) -> bool:
         rec.status = RecordStatus.ACTIVE
         rec.detail = ""
         await session.commit()
-        await notify_all(session, f"**Repaired** CNAME for `{service.domain}` on `{instance.name}`", "ok")
+        await emit(session, "repair", "ok",
+                   f"**Repaired** CNAME for `{service.domain}` on `{instance.name}`",
+                   [{"instance": instance.name, "kind": "cname", "status": "ok"}])
         return True
     except Exception as exc:
         rec.detail = str(exc)[:500]
@@ -170,7 +189,10 @@ async def retry_record(session: AsyncSession, record_id: int) -> bool:
         await dns.close()
 
 
-async def unpublish_service(session: AsyncSession, service_id: int) -> bool:
+async def unpublish_service(session: AsyncSession, service_id: int, on_step=None) -> bool:
+    async def step(**ev):
+        if on_step:
+            await on_step(ev)
     """Tear down everything in the ledger for a service.
 
     Returns True if every row was removed and the service deleted; False
@@ -184,9 +206,11 @@ async def unpublish_service(session: AsyncSession, service_id: int) -> bool:
     records = (
         await session.scalars(select(Record).where(Record.service_id == service.id))
     ).all()
+    detail_rows = []
     for rec in records:
         instance = await session.get(Instance, rec.instance_id)
         provider = _provider_for(instance)
+        await step(instance=instance.name, kind=rec.kind, status="running")
         try:
             if rec.kind == "proxy_host":
                 assert isinstance(provider, ProxyProvider)
@@ -204,10 +228,14 @@ async def unpublish_service(session: AsyncSession, service_id: int) -> bool:
                     RecordRef(name=service.domain, target="", external_id=rec.external_ref)
                 )
             await session.delete(rec)
+            detail_rows.append({"instance": instance.name, "kind": rec.kind, "status": "ok"})
+            await step(instance=instance.name, kind=rec.kind, status="ok")
         except Exception as exc:
             rec.status = RecordStatus.DELETING
             rec.detail = str(exc)[:500]
             all_ok = False
+            detail_rows.append({"instance": instance.name, "kind": rec.kind, "status": "fail", "detail": str(exc)[:200]})
+            await step(instance=instance.name, kind=rec.kind, status="fail", detail=str(exc)[:200])
         finally:
             await provider.close()
 
@@ -215,7 +243,9 @@ async def unpublish_service(session: AsyncSession, service_id: int) -> bool:
         await session.delete(service)
     await session.commit()
     if all_ok:
-        await notify_all(session, f"**Unpublished** `{service.domain}` \u2014 proxy host and DNS records removed", "ok")
+        await emit(session, "unpublish", "ok",
+                   f"**Unpublished** `{service.domain}` \u2014 proxy host and DNS records removed", detail_rows)
     else:
-        await notify_all(session, f"**Unpublish incomplete** for `{service.domain}` \u2014 some records failed to delete", "bad")
+        await emit(session, "unpublish", "bad",
+                   f"**Unpublish incomplete** for `{service.domain}` \u2014 some records failed to delete", detail_rows)
     return all_ok

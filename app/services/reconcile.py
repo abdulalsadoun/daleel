@@ -27,7 +27,7 @@ from ..models import Instance, Record, RecordStatus, Service, Target
 from ..providers import build_provider
 from ..providers.base import DnsProvider, ProxyProvider
 from ..security import decrypt_config
-from .notifier import notify_all
+from .events import emit
 
 
 def _provider_for(instance: Instance):
@@ -95,7 +95,8 @@ async def scan(session: AsyncSession) -> dict:
     await session.commit()
     if drifted:
         lines = ", ".join(f"`{d['domain']}` on {d['instance_name']}" for d in drifted[:8])
-        await notify_all(session, f"**Drift detected** \u2014 missing remotely: {lines}", "bad")
+        await emit(session, "drift", "bad", f"**Drift detected** \u2014 missing remotely: {lines}",
+                   [{"instance": d["instance_name"], "kind": d["kind"], "status": "fail", "detail": d["domain"]} for d in drifted])
 
     # -- unmanaged: remote artifacts with no service -----------------------
     unmanaged = []
@@ -214,7 +215,7 @@ async def adopt(session: AsyncSession, *, domain: str, target_id: int) -> Servic
         select(Service).options(selectinload(Service.records).selectinload(Record.instance)).where(Service.id == service.id)
     )).records if r.status == RecordStatus.FAILED]
     if gaps:
-        await notify_all(session, f"**Adopted** `{domain}` \u2014 missing DNS on: {', '.join(gaps)}", "warn")
+        await emit(session, "adopt", "warn", f"**Adopted** `{domain}` \u2014 missing DNS on: {', '.join(gaps)}")
     else:
-        await notify_all(session, f"**Adopted** `{domain}` \u2014 now managed by Daleel", "ok")
+        await emit(session, "adopt", "ok", f"**Adopted** `{domain}` \u2014 now managed by Daleel")
     return service

@@ -1,51 +1,113 @@
-"""Admin auth.
+"""Admin auth — hardened.
 
-One admin password (hash stored in app_settings under
-'admin_password_hash'). Sessions are stateless signed tokens:
-"<expiry_ts>.<hmac(secret_key, expiry_ts)>" in an httponly cookie —
-no session table, survives restarts, invalidated by changing the
-secret key or the expiry passing.
+Sessions are server-side rows (AuthSession): the cookie carries a random
+token, the DB stores only its SHA-256, and logout/`sign out everywhere`
+delete rows, which genuinely revokes them. Login is rate-limited per
+source IP with a lockout window, and auth failures are recorded to the
+activity log.
 """
 
 from __future__ import annotations
 
 import hashlib
-import hmac
+import secrets
 import time
+from datetime import datetime, timedelta, timezone
 
-from fastapi import Cookie, Depends, HTTPException
-from sqlalchemy import select
+from fastapi import Cookie, Depends, HTTPException, Request
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .config import settings
 from .db import get_session
-from .models import AppSetting
+from .models import AppSetting, AuthSession
 
 COOKIE_NAME = "daleel_session"
 ADMIN_HASH_KEY = "admin_password_hash"
 
-
-def _sign(payload: str) -> str:
-    return hmac.new(settings.secret_key.encode(), payload.encode(), hashlib.sha256).hexdigest()
-
-
-def create_session_token(max_age: int | None = None) -> str:
-    expiry = int(time.time()) + (max_age or settings.session_max_age)
-    payload = str(expiry)
-    return f"{payload}.{_sign(payload)}"
+# -- login rate limiting (in-memory; resets on restart, which is fine) -------
+MAX_FAILURES = 5
+WINDOW_SECONDS = 15 * 60
+_ATTEMPTS: dict[str, list[float]] = {}
 
 
-def verify_session_token(token: str | None) -> bool:
-    if not token or "." not in token:
+def client_ip(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def rate_limit_check(ip: str) -> int:
+    """Return seconds until allowed, or 0 if allowed."""
+    now = time.time()
+    attempts = [t for t in _ATTEMPTS.get(ip, []) if now - t < WINDOW_SECONDS]
+    _ATTEMPTS[ip] = attempts
+    if len(attempts) >= MAX_FAILURES:
+        return int(WINDOW_SECONDS - (now - attempts[0])) + 1
+    return 0
+
+
+def rate_limit_record_failure(ip: str) -> None:
+    _ATTEMPTS.setdefault(ip, []).append(time.time())
+
+
+def rate_limit_clear(ip: str) -> None:
+    _ATTEMPTS.pop(ip, None)
+
+
+# -- sessions -----------------------------------------------------------------
+
+def _hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+async def create_session(db: AsyncSession, ip: str = "", user_agent: str = "") -> str:
+    token = secrets.token_urlsafe(32)
+    now = datetime.now(timezone.utc)
+    db.add(
+        AuthSession(
+            token_hash=_hash_token(token),
+            expires_at=now + timedelta(seconds=settings.session_max_age),
+            ip=ip[:64],
+            user_agent=user_agent[:160],
+        )
+    )
+    # opportunistic cleanup of expired rows
+    await db.execute(delete(AuthSession).where(AuthSession.expires_at < now))
+    await db.commit()
+    return token
+
+
+async def session_valid(db: AsyncSession, token: str | None) -> bool:
+    if not token:
         return False
-    payload, sig = token.rsplit(".", 1)
-    if not hmac.compare_digest(sig, _sign(payload)):
+    row = await db.scalar(
+        select(AuthSession).where(AuthSession.token_hash == _hash_token(token))
+    )
+    if row is None:
         return False
-    try:
-        return int(payload) > time.time()
-    except ValueError:
-        return False
+    expires = row.expires_at
+    if expires.tzinfo is None:  # SQLite may return naive datetimes
+        expires = expires.replace(tzinfo=timezone.utc)
+    return expires > datetime.now(timezone.utc)
 
+
+async def revoke_session(db: AsyncSession, token: str | None) -> None:
+    if token:
+        await db.execute(
+            delete(AuthSession).where(AuthSession.token_hash == _hash_token(token))
+        )
+        await db.commit()
+
+
+async def revoke_all_sessions(db: AsyncSession) -> int:
+    result = await db.execute(delete(AuthSession))
+    await db.commit()
+    return result.rowcount or 0
+
+
+# -- setup state / dependency --------------------------------------------------
 
 async def get_admin_hash(session: AsyncSession) -> str | None:
     row = await session.scalar(select(AppSetting).where(AppSetting.key == ADMIN_HASH_KEY))
@@ -62,5 +124,5 @@ async def require_auth(
 ) -> None:
     if await needs_setup(session):
         raise HTTPException(status_code=409, detail="Setup required")
-    if not verify_session_token(daleel_session):
+    if not await session_valid(session, daleel_session):
         raise HTTPException(status_code=401, detail="Not authenticated")

@@ -25,6 +25,53 @@ async function api(path, opts = {}) {
   return data;
 }
 
+function busy(btn, on = true) {
+  btn.disabled = on;
+  btn.classList.toggle("loading", on);
+}
+
+async function streamOp(path, body, onLine) {
+  const res = await fetch("/api" + path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "same-origin",
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let i;
+    while ((i = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, i).trim();
+      buf = buf.slice(i + 1);
+      if (line) onLine(JSON.parse(line));
+    }
+  }
+}
+
+function taskRow(list, ev) {
+  const key = `${ev.instance}|${ev.kind}`;
+  let row = list.querySelector(`[data-task="${CSS.escape(key)}"]`);
+  if (!row) {
+    row = document.createElement("div");
+    row.dataset.task = key;
+    list.appendChild(row);
+  }
+  row.className = "st-" + (ev.status === "running" ? "run" : ev.status === "ok" ? "ok" : "fail");
+  const verb = { proxy_host: "proxy host", cname: "CNAME" }[ev.kind] || ev.kind;
+  row.textContent = `${ev.instance} \u2014 ${verb}${ev.detail ? " \u2014 " + ev.detail : ""}`;
+}
+
+function fmtLogMsg(raw) {
+  let s = esc(raw).replace(/\*\*/g, "");
+  return s.replace(/`([^`]+)`/g, '<span class="hl">$1</span>');
+}
+
 function toast(msg) {
   const el = document.createElement("div");
   el.className = "toast"; el.textContent = msg;
@@ -44,6 +91,7 @@ const icons = {
   server: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="3" y="4" width="18" height="7" rx="1.5"/><rect x="3" y="13" width="18" height="7" rx="1.5"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>',
   target: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/></svg>',
   drift: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M7 3v13a2 2 0 0 0 2 2h2M17 21V8a2 2 0 0 0-2-2h-2"/><path d="M4 6l3-3 3 3M20 18l-3 3-3-3"/></svg>',
+  logs: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M4 17l6-6-6-6M12 19h8"/></svg>',
   gear: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.5-2.4 1a7 7 0 0 0-2-1.2L14 3h-4l-.5 2.6a7 7 0 0 0-2 1.2l-2.4-1-2 3.5 2 1.5a7 7 0 0 0 0 2.4l-2 1.5 2 3.5 2.4-1a7 7 0 0 0 2 1.2L10 21h4l.5-2.6a7 7 0 0 0 2-1.2l2.4 1 2-3.5-2-1.5c.06-.4.1-.8.1-1.2z"/></svg>',
 };
 
@@ -224,6 +272,7 @@ function drawShell() {
     ["instances", "Instances", icons.server],
     ["targets", "Targets", icons.target],
     ["drift", "Drift", icons.drift],
+    ["logs", "Logs", icons.logs],
     ["settings", "Settings", icons.gear],
   ];
   app.innerHTML = `
@@ -231,11 +280,20 @@ function drawShell() {
       <div class="brand"><b>Daleel</b></div>
       ${nav.map(([id, label, ic]) => `<button class="nav-item ${state.view === id ? "active" : ""}" data-view="${id}">${ic}${label}</button>`).join("")}
       <div class="spacer"></div>
+      <a class="gh-star" href="https://github.com/abdulalsadoun/daleel" target="_blank" rel="noopener">
+        <span class="shine"></span>
+        <svg viewBox="0 0 24 24"><path d="M12 2.5l2.9 5.9 6.5.95-4.7 4.6 1.1 6.5L12 17.4l-5.8 3.05 1.1-6.5-4.7-4.6 6.5-.95z"/></svg>
+        Star on GitHub<span class="count" id="gh-count"></span>
+      </a>
       <button class="nav-item" id="logout">Sign out</button>
     </div>
     <div class="main" id="main"></div>`;
   app.querySelectorAll("[data-view]").forEach((b) => (b.onclick = () => { state.view = b.dataset.view; drawShell(); }));
   $("#logout").onclick = async () => { await api("/auth/logout", { method: "POST" }); renderLogin(); };
+  fetch("https://api.github.com/repos/abdulalsadoun/daleel")
+    .then((r) => (r.ok ? r.json() : null))
+    .then((d) => { if (d && $("#gh-count")) $("#gh-count").textContent = "\u2605 " + d.stargazers_count; })
+    .catch(() => {});
   views[state.view]();
 }
 
@@ -388,7 +446,13 @@ const views = {
       b.textContent = "…";
       const r = await api(`/records/${b.dataset.retry}/retry`, { method: "POST" }).catch(() => ({ ok: false }));
       toast(r.ok ? "Recreated" : "Retry failed");
-      views.drift();
+      if (r.ok) {
+        const row = b.closest("tr");
+        const table = row.closest("table");
+        row.remove();
+        if (!table.querySelector("[data-retry]")) table.insertAdjacentHTML("beforeend", '<tr><td class="empty">No drift — everything Daleel manages still exists.</td></tr>');
+        loadAll();
+      } else { b.textContent = "Recreate"; }
     }));
     $("#drift-body").querySelectorAll("[data-adopt]").forEach((b) => (b.onclick = async () => {
       const sel = $("#drift-body").querySelector(`.adopt-target[data-domain="${b.dataset.adopt}"]`);
@@ -398,22 +462,78 @@ const views = {
       try {
         await api("/services/adopt", { method: "POST", body: { domain: b.dataset.adopt, target_id: targetId } });
         toast(`${b.dataset.adopt} is now managed by Daleel`);
-        views.drift();
+        const row = b.closest("tr");
+        const table = row.closest("table");
+        row.remove();
+        if (!table.querySelector("[data-adopt]")) table.insertAdjacentHTML("beforeend", '<tr><td colspan="4" class="empty">Nothing unmanaged — Daleel knows about every proxy host.</td></tr>');
+        loadAll();
       } catch (err) { toast(err.message); b.textContent = "Adopt"; }
     }));
+  },
+
+  async logs() {
+    $("#main").innerHTML = `<div class="page-head"><h1>Logs</h1></div>
+      <div class="terminal">
+        <div class="term-head"><span class="tl r"></span><span class="tl y"></span><span class="tl g"></span><span class="term-title">daleel \u2014 activity</span></div>
+        <div class="term-body" id="logbody"><div class="empty">Loading\u2026</div></div>
+      </div>`;
+    let events;
+    try { events = await api("/events"); } catch (err) { $("#logbody").innerHTML = `<div class="empty">${esc(err.message)}</div>`; return; }
+    const tagCls = { ok: "tag-ok", warn: "tag-warn", bad: "tag-bad", info: "tag-info" };
+    $("#logbody").innerHTML = (events.length ? events.map((e) => `
+      <details class="log-entry">
+        <summary>
+          <span class="chev">\u25b6</span>
+          <span class="ts">${esc(new Date(e.created_at).toLocaleTimeString([], { hour12: false }))}</span>
+          <span class="tag ${tagCls[e.level] || "tag-info"}">${esc(e.kind.toUpperCase())}</span>
+          <span class="msg">${fmtLogMsg(e.message)}</span>
+        </summary>
+        ${e.details && e.details.length ? `<div class="log-sub">${e.details.map((d) => `<div class="st-${d.status === "ok" ? "ok" : "fail"}">${esc(d.instance)} \u2014 ${esc(d.kind)}${d.detail ? " \u2014 " + esc(d.detail) : ""}</div>`).join("")}</div>` : ""}
+      </details>`).join("") : '<div class="empty">Nothing yet \u2014 publish something.</div>') + '<span class="term-cursor"></span>';
   },
 
   settings() {
     const current = document.documentElement.dataset.theme;
     $("#main").innerHTML = `
       <div class="page-head"><h1>Settings</h1></div>
-      <div class="card" style="max-width:460px">
+      <div class="card" style="max-width:460px;margin-bottom:14px">
         <div style="font-weight:600;font-size:13.5px;margin-bottom:10px">Theme</div>
         <div class="theme-row">
           ${["noor", "layl", "terminal"].map((t) => `<div class="theme-chip ${t === current ? "active" : ""}" data-theme-pick="${t}">${t[0].toUpperCase() + t.slice(1)}</div>`).join("")}
         </div>
+      </div>
+      <div class="card" style="max-width:460px">
+        <div style="font-weight:600;font-size:13.5px;margin-bottom:4px">Security</div>
+        <form id="pw-form">
+          <label>Current password</label><input type="password" id="pw-cur" autocomplete="current-password" />
+          <label>New password (8+ characters)</label><input type="password" id="pw-new" autocomplete="new-password" />
+          <div class="form-actions">
+            <button class="btn primary" id="pw-go">Change password</button>
+            <button class="btn danger" type="button" id="logout-all">Sign out everywhere</button>
+          </div>
+          <div class="form-msg" id="pw-msg"></div>
+          <p class="hint" style="margin-top:10px">Changing the password signs out every other session. \u201cSign out everywhere\u201d revokes all sessions including other devices.</p>
+        </form>
       </div>`;
     $("#main").querySelectorAll("[data-theme-pick]").forEach((c) => (c.onclick = () => { setTheme(c.dataset.themePick); views.settings(); }));
+    $("#pw-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const btn = $("#pw-go"); busy(btn);
+      const msg = $("#pw-msg");
+      try {
+        await api("/auth/change-password", { method: "POST", body: {
+          current_password: $("#pw-cur").value, new_password: $("#pw-new").value,
+        }});
+        msg.className = "form-msg ok"; msg.textContent = "Password changed \u2014 other sessions signed out.";
+        $("#pw-cur").value = ""; $("#pw-new").value = "";
+      } catch (err) { msg.className = "form-msg bad"; msg.textContent = err.message; }
+      busy(btn, false);
+    };
+    $("#logout-all").onclick = async () => {
+      if (!confirm("Sign out every session, including this one?")) return;
+      await api("/auth/logout-all", { method: "POST" }).catch(() => {});
+      renderLogin();
+    };
   },
 };
 
@@ -427,7 +547,7 @@ function servicesPanel() {
         <tr><th>Domain</th><th>Forward</th><th>Status</th><th></th></tr>
         ${state.services.map((s) => `
           <tr class="rowbtn" data-expand="${s.id}">
-            <td>${esc(s.domain)}</td>
+            <td><span class="row-chev">\u25b6</span><a class="domain-link" href="https://${esc(s.domain)}" target="_blank" rel="noopener">${esc(s.domain)}</a></td>
             <td class="mono muted">${esc(s.forward_ip)}:${s.forward_port}</td>
             <td>${statusBadge(s.sync_status)}</td>
             <td style="text-align:right"><button class="btn small danger" data-unpub="${s.id}">Unpublish</button></td>
@@ -450,9 +570,11 @@ function servicesPanel() {
 function bindServicesPanel() {
   $("#publish").onclick = () => drawerPublishForm();
   $("#main").querySelectorAll("[data-expand]").forEach((row) => (row.onclick = (e) => {
-    if (e.target.closest("button")) return;
+    if (e.target.closest("button") || e.target.closest("a")) return;
     const rec = $(`[data-records="${row.dataset.expand}"]`);
-    rec.style.display = rec.style.display === "none" ? "" : "none";
+    const open = rec.style.display === "none";
+    rec.style.display = open ? "" : "none";
+    row.classList.toggle("open", open);
   }));
   $("#main").querySelectorAll("[data-unpub]").forEach((b) => (b.onclick = async () => {
     if (!confirm("Unpublish this service? The proxy host and DNS records will be deleted.")) return;
@@ -494,7 +616,7 @@ function drawerPublishForm() {
         <div><label>Forward port</label><input id="p-port" type="number" min="1" max="65535" placeholder="8096" /></div>
       </div>
       <div class="row2">
-        <div><label>Scheme</label><select id="p-scheme"><option>http</option><option>https</option></select></div>
+        <div><label>Scheme <span class="muted">(how NPM reaches the backend \u2014 usually http)</span></label><select id="p-scheme"><option selected>http</option><option>https</option></select></div>
         <div><label>Target</label><select id="p-target">${state.targets.map((t) => `<option value="${t.id}">${esc(t.name)}</option>`).join("")}</select></div>
       </div>
       <div class="form-actions"><button class="btn primary">Publish</button></div>

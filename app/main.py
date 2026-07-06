@@ -11,14 +11,14 @@ from contextlib import asynccontextmanager
 
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from .config import settings
 from .db import init_db
 from .providers import PROVIDERS
-from .routes import drift, instances, setup_auth, targets_services
+from .routes import drift, instances, setup_auth, stream_events, targets_services
 
 log = logging.getLogger("daleel")
 
@@ -38,6 +38,24 @@ async def lifespan(app: FastAPI):
 def create_app() -> FastAPI:
     app = FastAPI(title="Daleel", version="0.1.0", lifespan=lifespan)
 
+    @app.middleware("http")
+    async def security_headers(request: Request, call_next):
+        resp = await call_next(request)
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("X-Frame-Options", "DENY")
+        resp.headers.setdefault("Referrer-Policy", "same-origin")
+        resp.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; "
+            "script-src 'self'; "
+            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+            "font-src https://fonts.gstatic.com; "
+            "img-src 'self' data:; "
+            "connect-src 'self' https://api.github.com; "
+            "frame-ancestors 'none'",
+        )
+        return resp
+
     @app.get("/api/health")
     async def health() -> dict:
         return {"status": "ok", "providers": sorted(PROVIDERS)}
@@ -46,6 +64,7 @@ def create_app() -> FastAPI:
     app.include_router(instances.router)
     app.include_router(targets_services.router)
     app.include_router(drift.router)
+    app.include_router(stream_events.router)
 
     static_dir = Path(__file__).parent / "static"
     app.mount("/static", StaticFiles(directory=static_dir), name="static")

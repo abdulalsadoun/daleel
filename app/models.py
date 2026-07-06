@@ -139,3 +139,32 @@ class AppSetting(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow
     )
+
+
+class Event(Base):
+    """Activity log entry. `details` holds per-instance step results:
+    [{"instance": "...", "kind": "proxy_host|cname|notify", "status": "ok|fail", "detail": "..."}]
+    """
+
+    __tablename__ = "events"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    kind: Mapped[str] = mapped_column(String(24))  # publish|unpublish|adopt|repair|drift
+    level: Mapped[str] = mapped_column(String(8), default="ok")  # ok|warn|bad|info
+    message: Mapped[str] = mapped_column(String(500))
+    details: Mapped[list] = mapped_column(JSON, default=list)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class AuthSession(Base):
+    """Server-side session: logout actually revokes, tokens are hashed at
+    rest (a DB leak doesn't yield usable cookies)."""
+
+    __tablename__ = "auth_sessions"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    ip: Mapped[str] = mapped_column(String(64), default="")
+    user_agent: Mapped[str] = mapped_column(String(160), default="")

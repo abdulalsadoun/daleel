@@ -229,3 +229,52 @@ async def test_drift_scan_notifies(client: AsyncClient):
     assert len(scan["drifted"]) == 1
     assert len(SENT) == 1
     assert SENT[0][0] == "bad" and "Drift detected" in SENT[0][1] and "ha.klawchi.com" in SENT[0][1]
+
+
+# --------------------------------------------------------------------------
+# Streaming + events log
+# --------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_publish_stream_emits_steps_and_done(client: AsyncClient):
+    _, _, _, target = await seed_env(client)
+    lines = []
+    async with client.stream("POST", "/api/services/stream", json={
+        "name": "jf", "domain": "jf.klawchi.com",
+        "forward_ip": "10.6.6.90", "forward_port": 8096, "target_id": target["id"]}) as resp:
+        assert resp.status_code == 200
+        async for line in resp.aiter_lines():
+            if line.strip():
+                lines.append(__import__("json").loads(line))
+    steps = [l for l in lines if l["type"] == "step"]
+    assert {"proxy_host", "cname"} == {s["kind"] for s in steps}
+    assert steps[0]["status"] == "running"
+    assert [l for l in lines if l["type"] == "done"][0]["fully_synced"] is True
+
+    # unpublish stream too
+    svc = (await client.get("/api/services")).json()[0]
+    lines = []
+    async with client.stream("POST", f"/api/services/{svc['id']}/unpublish-stream") as resp:
+        async for line in resp.aiter_lines():
+            if line.strip():
+                lines.append(__import__("json").loads(line))
+    assert [l for l in lines if l["type"] == "done"][0]["ok"] is True
+    assert (await client.get("/api/services")).json() == []
+
+
+@pytest.mark.asyncio
+async def test_events_log_records_operations(client: AsyncClient):
+    _, _, _, target = await seed_env(client)
+    await client.post("/api/services", json={
+        "name": "jf", "domain": "jf.klawchi.com",
+        "forward_ip": "10.6.6.90", "forward_port": 8096, "target_id": target["id"]})
+    svc = (await client.get("/api/services")).json()[0]
+    await client.delete(f"/api/services/{svc['id']}")
+
+    events = (await client.get("/api/events")).json()
+    kinds = [e["kind"] for e in events]
+    assert kinds[:2] == ["unpublish", "publish"]  # newest first
+    pub = events[1]
+    assert pub["level"] == "ok" and "jf.klawchi.com" in pub["message"]
+    assert {d["instance"] for d in pub["details"]} == {"npm-main", "pihole-p920", "pihole-nuc"}
+    assert all(d["status"] == "ok" for d in pub["details"])

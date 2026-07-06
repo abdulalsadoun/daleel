@@ -14,12 +14,14 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
 import app.db as db
+from app import auth as auth_mod
 from app.models import Base
 from tests.test_core import FakeDns, FakeProxy  # noqa: F401  (registers fakes)
 
 
 @pytest_asyncio.fixture
 async def client(monkeypatch):
+    auth_mod._ATTEMPTS.clear()
     engine = create_async_engine(
         "sqlite+aiosqlite:///:memory:",
         connect_args={"check_same_thread": False},
@@ -184,3 +186,68 @@ async def test_ui_served_at_root(client: AsyncClient):
     assert r.status_code == 200 and "renderWizard" in r.text
     r = await client.get("/static/style.css")
     assert r.status_code == 200 and 'data-theme="terminal"' in r.text
+
+
+@pytest.mark.asyncio
+async def test_login_rate_limit_locks_out(client: AsyncClient):
+    await do_setup(client)
+    await client.post("/api/auth/logout")
+    for _ in range(5):
+        r = await client.post("/api/auth/login", json={"password": "wrong-wrong"})
+        assert r.status_code == 401
+    r = await client.post("/api/auth/login", json={"password": "wrong-wrong"})
+    assert r.status_code == 429
+    assert "Try again" in r.json()["detail"]
+    # even the CORRECT password is locked out during the window
+    r = await client.post("/api/auth/login", json={"password": "hunter2hunter2"})
+    assert r.status_code == 429
+    # failures were logged as events
+    from app import auth as auth_mod
+    auth_mod._ATTEMPTS.clear()
+    r = await client.post("/api/auth/login", json={"password": "hunter2hunter2"})
+    assert r.status_code == 200
+    events = (await client.get("/api/events")).json()
+    assert any(e["kind"] == "auth" and "Failed login" in e["message"] for e in events)
+    assert any(e["kind"] == "auth" and "locked out" in e["message"] for e in events)
+
+
+@pytest.mark.asyncio
+async def test_logout_actually_revokes_session(client: AsyncClient):
+    await do_setup(client)
+    assert (await client.get("/api/instances")).status_code == 200
+    cookie = client.cookies.get("daleel_session")
+    await client.post("/api/auth/logout")
+    # Even replaying the old cookie fails now — server-side revocation
+    r = await client.get("/api/instances", cookies={"daleel_session": cookie})
+    assert r.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_change_password_revokes_other_sessions(client: AsyncClient):
+    await do_setup(client)
+    old_cookie = client.cookies.get("daleel_session")
+
+    r = await client.post("/api/auth/change-password",
+                          json={"current_password": "wrong", "new_password": "brand-new-pass"})
+    assert r.status_code == 401
+
+    r = await client.post("/api/auth/change-password",
+                          json={"current_password": "hunter2hunter2", "new_password": "brand-new-pass"})
+    assert r.status_code == 200
+    # this client got a fresh cookie and still works
+    assert (await client.get("/api/instances")).status_code == 200
+    # the pre-change session token is dead
+    r = await client.get("/api/instances", cookies={"daleel_session": old_cookie})
+    assert r.status_code == 401
+    # old password no longer logs in; new one does
+    await client.post("/api/auth/logout")
+    assert (await client.post("/api/auth/login", json={"password": "hunter2hunter2"})).status_code == 401
+    assert (await client.post("/api/auth/login", json={"password": "brand-new-pass"})).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_security_headers_present(client: AsyncClient):
+    r = await client.get("/api/setup/status")
+    assert r.headers["x-content-type-options"] == "nosniff"
+    assert r.headers["x-frame-options"] == "DENY"
+    assert "content-security-policy" in r.headers

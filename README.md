@@ -1,4 +1,4 @@
-# Daleel (دليل)
+# Daleel
 
 *Publish a service once, correctly, everywhere.*
 
